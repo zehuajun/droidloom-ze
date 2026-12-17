@@ -1,0 +1,515 @@
+x86_64: 为 Intel GPU 构建并提供 Vulkan 驱动
+
+From: zehuajun <zehuajun@zehuajun.top>
+
+解决 #135：x86_64 镜像之前只为 AMD 构建 RADV（vulkan.radeon），
+Intel Arc（i915/xe）cell 没有可用的 Vulkan 设备，纯 Vulkan 游戏崩溃。
+
+- BoardConfig.mk 的 BOARD_MESA3D_VULKAN_DRIVERS 增加 intel（构建 ANV），
+  x86_64 产品打包 vulkan.intel。
+- CellSpec 新增可选 vulkan_hal，由 setup / 本地更新从所选 renderer 的
+  vendor 推导（amdgpu→radeon、i915/xe→intel、msm/adreno→freedreno）；
+  转发模式仍由 graphics_backend 固定为 droidloom。
+- supervisor 绑定的 product properties 按 cell 写入 ro.hardware.vulkan，
+  覆盖镜像里烧死的 radeon 默认值；缺省仍保留镜像原值。
+- setup 判断配置是否最新时纳入 vulkan_hal，升级后自动补齐。
+- 更新契约测试与相关说明文档。
+---
+ android/device/droidloom-x86_64-product.json       |    2 
+ android/device/droidloom_x86_64/BoardConfig.mk     |   10 +-
+ .../device/droidloom_x86_64/droidloom_x86_64.mk    |    4 +
+ android/mesa/README.md                             |    3 +
+ docs/gpu-forwarding.md                             |    3 -
+ .../tests/repository_contracts.rs                  |    3 -
+ runtime/droidloom-package-support/src/main.rs      |   42 ++++++++
+ runtime/droidloom-supervisor/src/development.rs    |    4 +
+ .../src/development_network.rs                     |    1 
+ runtime/droidloom-supervisor/src/host_gpu.rs       |   27 +++++
+ runtime/droidloom-supervisor/src/lib.rs            |  100 ++++++++++++++++++--
+ runtime/droidloom-supervisor/src/linux_plan.rs     |    1 
+ tools/droidloom-update/src/assemble.rs             |    8 ++
+ 13 files changed, 186 insertions(+), 22 deletions(-)
+
+diff --git a/android/device/droidloom-x86_64-product.json b/android/device/droidloom-x86_64-product.json
+index 0a9a4b6..8943611 100644
+--- a/android/device/droidloom-x86_64-product.json
++++ b/android/device/droidloom-x86_64-product.json
+@@ -15,7 +15,7 @@
+   "built_by_droidloom": {
+     "partition": "vendor",
+     "filesystem": "ext4",
+-    "graphics": "native AMD minigbm, RadeonSI EGL/GLES, and RADV Vulkan",
++    "graphics": "native AMD/Intel minigbm, RadeonSI/Iris EGL/GLES, and RADV/ANV Vulkan",
+     "display_transport": "Droidloom-composed DMA-BUFs delivered to Denial",
+     "forbidden_fallbacks": ["gfxstream", "virgl", "llvmpipe", "DRM card node"]
+   }
+diff --git a/android/device/droidloom_x86_64/BoardConfig.mk b/android/device/droidloom_x86_64/BoardConfig.mk
+index 92ed37e..502a60a 100644
+--- a/android/device/droidloom_x86_64/BoardConfig.mk
++++ b/android/device/droidloom_x86_64/BoardConfig.mk
+@@ -37,12 +37,14 @@ SOONG_CONFIG_NAMESPACES += minigbm
+ SOONG_CONFIG_minigbm += platform
+ SOONG_CONFIG_minigbm_platform := droidloom_x86
+ 
+-# Produce Bionic RadeonSI and Iris EGL/GLES drivers for the two supported host
+-# GPU families. This remains fully native: there is no gfxstream, virgl, or
+-# software renderer between the Android app and the kernel DRM driver.
++# Produce Bionic RadeonSI and Iris EGL/GLES drivers and RADV and ANV Vulkan
++# drivers for the two supported host GPU families. Setup chooses the Vulkan
++# HAL per cell from the renderer vendor. This remains fully native: there is no
++# gfxstream, virgl, or software renderer between the Android app and the kernel
++# DRM driver.
+ BOARD_MESA3D_USES_MESON_BUILD := true
+ BOARD_MESA3D_GALLIUM_DRIVERS := radeonsi iris
+-BOARD_MESA3D_VULKAN_DRIVERS := amd
++BOARD_MESA3D_VULKAN_DRIVERS := amd intel
+ BOARD_MESA3D_BUILD_LIBGBM := true
+ # Mesa 26 can compile RadeonSI shaders with ACO. Keep the Android vendor image
+ # independent from an otherwise unused target LLVM runtime; RADV already uses
+diff --git a/android/device/droidloom_x86_64/droidloom_x86_64.mk b/android/device/droidloom_x86_64/droidloom_x86_64.mk
+index 5052594..a13aa98 100644
+--- a/android/device/droidloom_x86_64/droidloom_x86_64.mk
++++ b/android/device/droidloom_x86_64/droidloom_x86_64.mk
+@@ -63,6 +63,7 @@ PRODUCT_PACKAGES += \
+     libGLESv1_CM_mesa \
+     libGLESv2_mesa \
+     vulkan.radeon \
++    vulkan.intel \
+     vulkan.droidloom
+ 
+ PRODUCT_COPY_FILES += \
+@@ -93,6 +94,9 @@ PRODUCT_COPY_FILES += \
+ # Games are not held to Android's 60 fps default: SurfaceFlinger rounds it
+ # down to a divisor of the host's refresh, 48 fps on a 144 Hz screen.
+ # The base names a default ringtone and notification sound, but no alarm.
++# ro.hardware.vulkan here is the image default only: setup overrides it per
++# cell from the renderer (`vulkan_hal` in cell.json), so Intel hosts load
++# vulkan.intel.
+ PRODUCT_VENDOR_PROPERTIES += \
+     debug.graphics.game_default_frame_rate.disabled=true \
+     ro.config.alarm_alert=Alarm_Classic.ogg \
+diff --git a/android/mesa/README.md b/android/mesa/README.md
+index ae9af57..935b6b6 100644
+--- a/android/mesa/README.md
++++ b/android/mesa/README.md
+@@ -18,6 +18,9 @@ The ARM64 product builds Gallium Freedreno, Panfrost and Zink, Vulkan Freedreno
+ (Turnip), and both MSM and KGSL kernel interfaces. Native DRM remains the cell
+ default. Droidloom's product does not enable the Mali Vulkan driver, so games
+ on a Mali start on Mesa's OpenGL instead of ANGLE.
++The x86_64 product builds Gallium RadeonSI and Iris plus Vulkan RADV and ANV;
++setup records the renderer's Vulkan HAL in `cell.json` and overrides
++`ro.hardware.vulkan` per cell.
+ Explicit `graphics_backend: "kgsl_dma_heap"` selects Zink over Turnip and the
+ portable minigbm allocator; see `docs/architecture.md` for the device boundary.
+ No software renderer is included.
+diff --git a/docs/gpu-forwarding.md b/docs/gpu-forwarding.md
+index 54a011b..2117c5c 100644
+--- a/docs/gpu-forwarding.md
++++ b/docs/gpu-forwarding.md
+@@ -43,7 +43,8 @@ skips an older one, and `droidloomctl gpu` lists it with its version.
+ With forwarding, the cell's render node stays on an AMD or Intel GPU when the
+ host has one. Setup (`runtime/droidloom-supervisor/src/host_gpu.rs`) names
+ GPUs by PCI address, because render-node numbers follow driver load order. It
+-writes the result into `cell.json` (`render_node`, `graphics_backend`) and the
++writes the result into `cell.json` (`render_node`, `graphics_backend`, and
++`vulkan_hal` for the native renderer) and the
+ forwarded GPU into `/etc/droidloom/runtime.env` as `DROIDLOOM_GPU`, which
+ `droidloom-gpu-server` reads. Package installs and every `droidloomctl start`
+ resolve the choice again and rerun setup when the host's GPUs changed.
+diff --git a/runtime/droidloom-contracts/tests/repository_contracts.rs b/runtime/droidloom-contracts/tests/repository_contracts.rs
+index d9b387c..99832a3 100644
+--- a/runtime/droidloom-contracts/tests/repository_contracts.rs
++++ b/runtime/droidloom-contracts/tests/repository_contracts.rs
+@@ -466,7 +466,7 @@ fn x86_64_product_uses_native_amd_and_intel_dmabufs_and_drivers() {
+     assert!(board.contains("TARGET_ARCH := x86_64"));
+     assert!(board.contains("SOONG_CONFIG_minigbm_platform := droidloom_x86"));
+     assert!(board.contains("BOARD_MESA3D_GALLIUM_DRIVERS := radeonsi iris"));
+-    assert!(board.contains("BOARD_MESA3D_VULKAN_DRIVERS := amd"));
++    assert!(board.contains("BOARD_MESA3D_VULKAN_DRIVERS := amd intel"));
+     assert!(board.contains("BOARD_MESA3D_MESON_ARGS := -Damd-use-llvm=false"));
+     for forbidden in ["gfxstream", "virgl", "llvmpipe"] {
+         assert!(
+@@ -483,6 +483,7 @@ fn x86_64_product_uses_native_amd_and_intel_dmabufs_and_drivers() {
+     assert!(product.contains("PRODUCT_BUILD_VENDOR_IMAGE := true"));
+     assert!(product.contains("android.hardware.graphics.allocator-service.minigbm"));
+     assert!(product.contains("vulkan.radeon"));
++    assert!(product.contains("vulkan.intel"));
+     assert!(product.contains("ro.hardware.vulkan=radeon"));
+     // The cell's `forwarding` graphics pairing selects it over radeon.
+     assert!(product.contains("vulkan.droidloom"));
+diff --git a/runtime/droidloom-package-support/src/main.rs b/runtime/droidloom-package-support/src/main.rs
+index 93fd4f8..da18db1 100644
+--- a/runtime/droidloom-package-support/src/main.rs
++++ b/runtime/droidloom-package-support/src/main.rs
+@@ -229,6 +229,14 @@ fn configuration(
+     }
+     recipe["render_node"] = json!(graphics.render_node);
+     recipe["graphics_backend"] = json!(graphics.backend);
++    match graphics.vulkan_hal() {
++        Some(hal) => recipe["vulkan_hal"] = json!(hal),
++        None => {
++            if let Some(settings) = recipe.as_object_mut() {
++                settings.remove("vulkan_hal");
++            }
++        }
++    }
+     recipe["data_dir"] = json!(format!("/var/lib/droidloom/users/{uid}/data"));
+     recipe["runtime_dir"] = json!(format!("/run/droidloom/cells/u{uid}"));
+     recipe["denial_socket"] = json!(format!("/run/user/{uid}/droidloom/native-bridge.sock"));
+@@ -262,11 +270,17 @@ fn configuration(
+     spec.validate()?;
+     Ok(recipe)
+ }
++/// Whether the configuration's graphics fields match `wanted`.
++fn graphics_current(spec: &Value, wanted: &Graphics) -> bool {
++    spec["render_node"] == json!(wanted.render_node)
++        && spec["graphics_backend"] == json!(wanted.backend)
++        && spec.get("vulkan_hal").and_then(Value::as_str)
++            == wanted.vulkan_hal().map(|hal| hal.name())
++}
+ /// Whether the configuration renders as `wanted`.
+ fn is_current(spec: &Value, wanted: &Graphics) -> bool {
+     fs::read_to_string(ENVIRONMENT).ok().as_deref() == Some(environment(wanted).as_str())
+-        && spec["render_node"] == json!(wanted.render_node)
+-        && spec["graphics_backend"] == json!(wanted.backend)
++        && graphics_current(spec, wanted)
+ }
+ /// The first start makes Droidloom start with the session from then on: the
+ /// link Settings' Android switch sets. Done once, so turning it off lasts.
+@@ -679,19 +693,39 @@ mod tests {
+         assert!(graphics(sys.path(), &GpuChoice::Auto).is_err());
+         node("renderD128", "0000:04:00.0", "nvidia");
+         node("renderD129", "0000:0a:00.0", "amdgpu");
++        node("renderD130", "0000:00:02.0", "i915");
+         let auto = graphics(sys.path(), &GpuChoice::Auto).unwrap();
+         assert!(environment(&auto).ends_with("DROIDLOOM_RENDER_NODE=/dev/dri/renderD129\nDROIDLOOM_GPU=0000:04:00.0\n"));
+         let spec = configuration(recipe(), None, 1000, &GpuChoice::Auto, &auto).unwrap();
+-        assert_eq!((&spec["graphics_backend"], spec.get("gpu")), (&json!("forwarding"), None));
++        assert_eq!((&spec["graphics_backend"], spec.get("gpu"), spec.get("vulkan_hal")), (&json!("forwarding"), None, None));
+         let amd: GpuChoice = "amd".parse().unwrap();
+         let native = graphics(sys.path(), &amd).unwrap();
+         assert!(!environment(&native).contains("DROIDLOOM_GPU"));
+         let spec = configuration(recipe(), Some(&spec), 1000, &amd, &native).unwrap();
+         assert_eq!((&spec["graphics_backend"], &spec["gpu"]), (&json!("drm"), &json!("amd")));
+-        assert_eq!(chosen_gpu(Some(&spec)).unwrap(), amd);
++        assert_eq!(spec["vulkan_hal"], "radeon");
++        let intel: GpuChoice = "intel".parse().unwrap();
++        let native = graphics(sys.path(), &intel).unwrap();
++        let spec = configuration(recipe(), Some(&spec), 1000, &intel, &native).unwrap();
++        assert_eq!((&spec["graphics_backend"], &spec["gpu"]), (&json!("drm"), &json!("intel")));
++        assert_eq!(spec["vulkan_hal"], "intel");
++        assert!(graphics_current(&spec, &native));
++        let amd = graphics(sys.path(), &amd).unwrap();
++        assert!(!graphics_current(&spec, &amd));
++        assert_eq!(chosen_gpu(Some(&spec)).unwrap(), intel);
+         assert_eq!(chosen_gpu(None).unwrap(), GpuChoice::Auto);
+     }
+     #[test]
++    fn missing_vulkan_hal_runs_setup() {
++        let spec = json!({"render_node": "/dev/dri/renderD128", "graphics_backend": "drm"});
++        let gpu = HostGpu { render_node: "/dev/dri/renderD128".into(), device: "0000:00:02.0".into(), driver: "i915".into() };
++        let intel = Graphics::resolve(&GpuChoice::Auto, &[gpu]).unwrap();
++        assert!(!graphics_current(&spec, &intel));
++        let mut current = spec;
++        current["vulkan_hal"] = json!("intel");
++        assert!(graphics_current(&current, &intel));
++    }
++    #[test]
+     fn setup_rejects_root_and_data_path_escape() {
+         assert!(configuration(recipe(), None, 0, &GpuChoice::Auto, &drm(128)).is_err());
+         let mut previous = configuration(recipe(), None, 1000, &GpuChoice::Auto, &drm(128)).unwrap();
+diff --git a/runtime/droidloom-supervisor/src/development.rs b/runtime/droidloom-supervisor/src/development.rs
+index 74e5b69..ad7f209 100644
+--- a/runtime/droidloom-supervisor/src/development.rs
++++ b/runtime/droidloom-supervisor/src/development.rs
+@@ -2420,7 +2420,9 @@ fn bind_product_properties(
+     let properties = crate::tracing::container_properties(&original);
+     let properties = crate::identity::product_properties(&properties, identity);
+     let properties = crate::app_properties::product_properties(&properties, identity);
+-    let properties = spec.graphics_backend.product_properties(&properties);
++    let properties = spec
++        .graphics_backend
++        .product_properties(&properties, spec.vulkan_hal);
+     let source = spec.runtime_dir.join("android-product.prop");
+     fs::write(&source, properties)
+         .map_err(|source| io_error("write Android product properties", source))?;
+diff --git a/runtime/droidloom-supervisor/src/development_network.rs b/runtime/droidloom-supervisor/src/development_network.rs
+index ace641d..3fbecdd 100644
+--- a/runtime/droidloom-supervisor/src/development_network.rs
++++ b/runtime/droidloom-supervisor/src/development_network.rs
+@@ -473,6 +473,7 @@ mod tests {
+             gpu: Default::default(),
+             render_node: PathBuf::from("/dev/dri/renderD128"),
+             graphics_backend: crate::GraphicsBackend::default(),
++            vulkan_hal: None,
+             denial_socket: PathBuf::from("/run/user/1001/denial.sock"),
+         }
+     }
+diff --git a/runtime/droidloom-supervisor/src/host_gpu.rs b/runtime/droidloom-supervisor/src/host_gpu.rs
+index 4ecd04d..dd2695b 100644
+--- a/runtime/droidloom-supervisor/src/host_gpu.rs
++++ b/runtime/droidloom-supervisor/src/host_gpu.rs
+@@ -14,7 +14,7 @@ use std::str::FromStr;
+ 
+ use serde::{Deserialize, Serialize};
+ 
+-use crate::GraphicsBackend;
++use crate::{GraphicsBackend, VulkanHal};
+ 
+ /// The first NVIDIA driver whose DRM device has timeline sync objects, which
+ /// GPU forwarding fences every frame with.
+@@ -242,6 +242,17 @@ impl Graphics {
+     pub fn forwarded(&self) -> Option<&str> {
+         (self.backend == GraphicsBackend::Forwarding).then_some(self.renderer.device.as_str())
+     }
++
++    /// Android's Vulkan HAL for the selected renderer, when the product ships
++    /// one. Forwarding and Mali override or omit Vulkan through the pairing.
++    pub fn vulkan_hal(&self) -> Option<VulkanHal> {
++        match self.renderer.vendor()? {
++            Vendor::Amd => Some(VulkanHal::Radeon),
++            Vendor::Intel => Some(VulkanHal::Intel),
++            Vendor::Qualcomm => Some(VulkanHal::Freedreno),
++            Vendor::Nvidia | Vendor::Mali => None,
++        }
++    }
+ }
+ 
+ impl Display for Graphics {
+@@ -323,6 +334,7 @@ mod tests {
+         let phone = [gpu(128, "ae01000.display-controller", "msm_dpu")];
+         let auto = Graphics::resolve(&GpuChoice::Auto, &phone).unwrap();
+         assert_eq!((auto.render_node.as_str(), auto.backend, auto.forwarded()), ("/dev/dri/renderD128", GraphicsBackend::Drm, None));
++        assert_eq!(auto.vulkan_hal(), Some(VulkanHal::Freedreno));
+         assert_eq!(Graphics::resolve(&"qualcomm".parse().unwrap(), &phone).unwrap(), auto);
+     }
+ 
+@@ -331,6 +343,7 @@ mod tests {
+         let phone = [gpu(128, "3d00000.gpu", "adreno")];
+         let auto = Graphics::resolve(&GpuChoice::Auto, &phone).unwrap();
+         assert_eq!((auto.render_node.as_str(), auto.backend, auto.forwarded()), ("/dev/dri/renderD128", GraphicsBackend::Drm, None));
++        assert_eq!(auto.vulkan_hal(), Some(VulkanHal::Freedreno));
+         assert_eq!(Graphics::resolve(&"qualcomm".parse().unwrap(), &phone).unwrap(), auto);
+     }
+ 
+@@ -340,6 +353,7 @@ mod tests {
+             let tablet = [gpu(128, "13000000.gpu", driver)];
+             let auto = Graphics::resolve(&GpuChoice::Auto, &tablet).unwrap();
+             assert_eq!((auto.render_node.as_str(), auto.backend, auto.forwarded()), ("/dev/dri/renderD128", GraphicsBackend::DrmDmaHeap, None));
++            assert_eq!(auto.vulkan_hal(), None);
+             assert_eq!(Graphics::resolve(&"mali".parse().unwrap(), &tablet).unwrap(), auto);
+         }
+     }
+@@ -350,8 +364,10 @@ mod tests {
+         let auto = Graphics::resolve(&GpuChoice::Auto, &both).unwrap();
+         assert_eq!((auto.render_node.as_str(), auto.backend), ("/dev/dri/renderD129", GraphicsBackend::Forwarding));
+         assert_eq!(auto.forwarded(), Some("0000:04:00.0"));
++        assert_eq!(auto.vulkan_hal(), None);
+         let amd = Graphics::resolve(&"amd".parse().unwrap(), &both).unwrap();
+         assert_eq!((amd.render_node.as_str(), amd.backend, amd.forwarded()), ("/dev/dri/renderD129", GraphicsBackend::Drm, None));
++        assert_eq!(amd.vulkan_hal(), Some(VulkanHal::Radeon));
+         let by_address = Graphics::resolve(&"04:00.0".parse().unwrap(), &both).unwrap();
+         assert_eq!(by_address, auto);
+         let alone = Graphics::resolve(&GpuChoice::Auto, &both[..1]).unwrap();
+@@ -362,6 +378,15 @@ mod tests {
+     fn missing_or_unsupported_gpus_are_named() {
+         let host = [gpu(128, "0000:01:00.0", "nouveau"), gpu(129, "0000:00:02.0", "i915")];
+         assert_eq!(Graphics::resolve(&GpuChoice::Auto, &host).unwrap().renderer, host[1]);
++        assert_eq!(
++            Graphics::resolve(&"intel".parse().unwrap(), &host).unwrap().vulkan_hal(),
++            Some(VulkanHal::Intel)
++        );
++        let xe = [gpu(129, "0000:04:00.0", "xe")];
++        assert_eq!(
++            Graphics::resolve(&GpuChoice::Auto, &xe).unwrap().vulkan_hal(),
++            Some(VulkanHal::Intel)
++        );
+         let nouveau = Graphics::resolve(&"0000:01:00.0".parse().unwrap(), &host).unwrap_err();
+         assert!(nouveau.contains("unsupported GPU 0000:01:00.0 (nouveau"), "{nouveau}");
+         let none = Graphics::resolve(&"nvidia".parse().unwrap(), &host).unwrap_err();
+diff --git a/runtime/droidloom-supervisor/src/lib.rs b/runtime/droidloom-supervisor/src/lib.rs
+index ed56ab6..4848a2d 100644
+--- a/runtime/droidloom-supervisor/src/lib.rs
++++ b/runtime/droidloom-supervisor/src/lib.rs
+@@ -146,6 +146,29 @@ pub enum GraphicsBackend {
+ /// apps cannot decode audio or video.
+ pub const MEDIA_DMA_HEAP: &str = "/dev/dma_heap/system";
+ 
++/// Android's `ro.hardware.vulkan` HAL chosen from the cell's renderer.
++#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum VulkanHal {
++    /// Mesa RADV on `amdgpu`.
++    Radeon,
++    /// Mesa ANV on `i915` or `xe`.
++    Intel,
++    /// Mesa Turnip on `msm`/`adreno`.
++    Freedreno,
++}
++
++impl VulkanHal {
++    /// Android's HAL name for `ro.hardware.vulkan` and `/vendor/lib64/hw`.
++    pub fn name(self) -> &'static str {
++        match self {
++            Self::Radeon => "radeon",
++            Self::Intel => "intel",
++            Self::Freedreno => "freedreno",
++        }
++    }
++}
++
+ impl GraphicsBackend {
+     /// Additional bounded device paths needed by this pairing.
+     pub fn auxiliary_devices(self) -> &'static [&'static str] {
+@@ -157,10 +180,20 @@ impl GraphicsBackend {
+         }
+     }
+ 
+-    /// Android's driver choices for this pairing, over the image's own.
+-    pub fn properties(self) -> &'static [(&'static str, &'static str)] {
++    /// Android's driver choices for this pairing and renderer, over the image's
++    /// own. The image can bake only one `ro.hardware.vulkan`, while AMD and
++    /// Intel share the native DRM pairing.
++    pub fn properties(
++        self,
++        vulkan_hal: Option<VulkanHal>,
++    ) -> &'static [(&'static str, &'static str)] {
+         match self {
+-            Self::Drm | Self::KgslDmaHeap => &[],
++            Self::Drm | Self::KgslDmaHeap => match vulkan_hal {
++                Some(VulkanHal::Radeon) => &[("ro.hardware.vulkan", "radeon")],
++                Some(VulkanHal::Intel) => &[("ro.hardware.vulkan", "intel")],
++                Some(VulkanHal::Freedreno) => &[("ro.hardware.vulkan", "freedreno")],
++                None => &[],
++            },
+             // The image has no Mali Vulkan driver for games' ANGLE to run on.
+             Self::DrmDmaHeap => &[("debug.graphics.angle.force_enable_angle_for_games", "0")],
+             Self::Forwarding => &[("ro.hardware.vulkan", "droidloom"), ("ro.hardware.egl", "angle")],
+@@ -169,8 +202,12 @@ impl GraphicsBackend {
+ 
+     /// `original` product properties with this pairing's driver choices.
+     /// Product properties load last, so they win over the vendor image's.
+-    pub(crate) fn product_properties(self, original: &str) -> String {
+-        let chosen = self.properties();
++    pub(crate) fn product_properties(
++        self,
++        original: &str,
++        vulkan_hal: Option<VulkanHal>,
++    ) -> String {
++        let chosen = self.properties(vulkan_hal);
+         let mut output = String::with_capacity(original.len() + 64);
+         for line in original.lines() {
+             if line
+@@ -243,6 +280,10 @@ pub struct CellSpec {
+     /// Host-validated graphics pairing. Omission uses native DRM.
+     #[serde(default)]
+     pub graphics_backend: GraphicsBackend,
++    /// Android's Vulkan HAL for the renderer, chosen by setup. Omission keeps
++    /// the vendor image's own `ro.hardware.vulkan`.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub vulkan_hal: Option<VulkanHal>,
+     /// Authenticated Denial endpoint exposed at the fixed Android path.
+     pub denial_socket: PathBuf,
+ }
+@@ -769,6 +810,7 @@ mod tests {
+             gpu: Default::default(),
+             render_node: "/dev/dri/renderD128".into(),
+             graphics_backend: GraphicsBackend::default(),
++            vulkan_hal: None,
+             denial_socket: "/run/user/1000/denial/native-bridge.sock".into(),
+         }
+     }
+@@ -801,18 +843,58 @@ mod tests {
+         assert!(serde_json::from_value::<CellSpec>(json).is_err());
+     }
+ 
++    #[test]
++    fn vulkan_hal_is_explicit_and_bounded() {
++        let original = spec();
++        let mut json = serde_json::to_value(&original).unwrap();
++        assert_eq!(json.get("vulkan_hal"), None);
++        json.as_object_mut().unwrap().remove("vulkan_hal");
++        let decoded: CellSpec = serde_json::from_value(json.clone()).unwrap();
++        assert_eq!(decoded.vulkan_hal, None);
++        for (text, hal) in [
++            ("radeon", VulkanHal::Radeon),
++            ("intel", VulkanHal::Intel),
++            ("freedreno", VulkanHal::Freedreno),
++        ] {
++            json["vulkan_hal"] = serde_json::json!(text);
++            let decoded: CellSpec = serde_json::from_value(json.clone()).unwrap();
++            assert_eq!(decoded.vulkan_hal, Some(hal));
++            assert_eq!(hal.name(), text);
++        }
++        json["vulkan_hal"] = serde_json::json!("droidloom");
++        assert!(serde_json::from_value::<CellSpec>(json).is_err());
++    }
++
+     #[test]
+     fn forwarding_chooses_its_drivers_once() {
+         let input = "ro.product.name=droidloom\nro.hardware.egl=mesa\n";
+-        assert_eq!(GraphicsBackend::Drm.product_properties(input), input);
+-        let result = GraphicsBackend::Forwarding.product_properties(input);
++        assert_eq!(GraphicsBackend::Drm.product_properties(input, None), input);
++        let result = GraphicsBackend::Forwarding.product_properties(input, Some(VulkanHal::Intel));
+         assert_eq!(result, "ro.product.name=droidloom\nro.hardware.vulkan=droidloom\nro.hardware.egl=angle\n");
+-        assert_eq!(GraphicsBackend::Forwarding.product_properties(&result), result);
++        assert_eq!(GraphicsBackend::Forwarding.product_properties(&result, None), result);
++    }
++
++    #[test]
++    fn native_renderer_selects_its_vulkan_hal() {
++        let input = "ro.product.name=droidloom\nro.hardware.vulkan=radeon\n";
++        assert_eq!(
++            GraphicsBackend::Drm.product_properties(input, Some(VulkanHal::Intel)),
++            "ro.product.name=droidloom\nro.hardware.vulkan=intel\n"
++        );
++        assert_eq!(
++            GraphicsBackend::Drm.product_properties(input, Some(VulkanHal::Radeon)),
++            input
++        );
++        let freedreno = "ro.product.name=droidloom\nro.hardware.vulkan=freedreno\n";
++        assert_eq!(
++            GraphicsBackend::KgslDmaHeap.product_properties(freedreno, Some(VulkanHal::Freedreno)),
++            freedreno
++        );
+     }
+ 
+     #[test]
+     fn mali_games_start_on_mesa() {
+-        let result = GraphicsBackend::DrmDmaHeap.product_properties("ro.product.name=droidloom\n");
++        let result = GraphicsBackend::DrmDmaHeap.product_properties("ro.product.name=droidloom\n", None);
+         assert_eq!(result, "ro.product.name=droidloom\ndebug.graphics.angle.force_enable_angle_for_games=0\n");
+     }
+ 
+diff --git a/runtime/droidloom-supervisor/src/linux_plan.rs b/runtime/droidloom-supervisor/src/linux_plan.rs
+index 6ca1e0c..5c4c6c2 100644
+--- a/runtime/droidloom-supervisor/src/linux_plan.rs
++++ b/runtime/droidloom-supervisor/src/linux_plan.rs
+@@ -923,6 +923,7 @@ mod tests {
+             gpu: Default::default(),
+             render_node: "/dev/dri/renderD128".into(),
+             graphics_backend: crate::GraphicsBackend::default(),
++            vulkan_hal: None,
+             denial_socket: "/run/user/1000/denial/native-bridge.sock".into(),
+         }
+     }
+diff --git a/tools/droidloom-update/src/assemble.rs b/tools/droidloom-update/src/assemble.rs
+index 831d07c..96eb263 100644
+--- a/tools/droidloom-update/src/assemble.rs
++++ b/tools/droidloom-update/src/assemble.rs
+@@ -618,6 +618,14 @@ fn configure_local(repo: &Path, payload: &Path, uid: u32) -> Result<()> {
+     println!("droidloom-update: GPU choice {choice}: {graphics}.");
+     spec["render_node"] = json!(graphics.render_node);
+     spec["graphics_backend"] = json!(graphics.backend);
++    match graphics.vulkan_hal() {
++        Some(hal) => spec["vulkan_hal"] = json!(hal),
++        None => {
++            if let Some(settings) = spec.as_object_mut() {
++                settings.remove("vulkan_hal");
++            }
++        }
++    }
+     let record = output(Command::new("getent").args(["passwd", &uid.to_string()]))?;
+     configure_target(
+         repo,
