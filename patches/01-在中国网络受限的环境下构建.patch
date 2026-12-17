@@ -1,0 +1,275 @@
+
+
+From: zehuajun <zehuajun@zehuajun.top>
+
+
+---
+ .workbuddy/memory/2026-12-17.md             |   37 ++++++++++++
+ android/manifest/m2-sparse-source-lock.json |    2 -
+ android/manifest/native-bridge-lock.json    |    2 -
+ docs/BUILDING.md                            |   86 +++++++++++++++++++++++++++
+ packaging/arch/Containerfile                |    2 -
+ tools/droidloom-package/src/validation.rs   |    2 -
+ tools/droidloom-source/src/lib.rs           |   10 ++-
+ tools/droidloom-update/src/native_bridge.rs |    2 -
+ 8 files changed, 132 insertions(+), 11 deletions(-)
+ create mode 100644 .workbuddy/memory/2026-12-17.md
+
+diff --git a/.workbuddy/memory/2026-12-17.md b/.workbuddy/memory/2026-12-17.md
+new file mode 100644
+index 0000000..4621433
+--- /dev/null
++++ b/.workbuddy/memory/2026-12-17.md
+@@ -0,0 +1,37 @@
++# 2026-12-17
++
++## Build constraints in this environment
++
++User is on NixOS/Nix and cannot reach GitHub or android.googlesource.com directly.
++GitHub access uses `https://v4.gh-proxy.org/https://github.com/...`; AOSP must come from a domestic mirror.
++
++Source-level findings:
++- `packaging/nixos/` flake only installs released pacman archives; it does not build Droidloom from source.
++- Full source build still requires rootless Podman, an Arch Linux builder image, `rsync`, host Cargo 1.93.0, and a running systemd user instance (`limit_memory` uses `systemctl --user`).
++- AOSP sparse sources are hard-validated: `m2-sparse-source-lock.json` keeps `remote_base = https://android.googlesource.com/` (`droidloom-source/src/lib.rs:27,265`), project origins must match the official URL, and each HEAD must be the pinned commit.
++- Safe approach: materialize the AOSP source on the host with a scoped `GIT_CONFIG_COUNT` `insteadOf` mapping to the domestic mirror, then run `droidloom-package build --source-cache /abs/path`. Do not leave the rewrite active during package build/verification, because `git remote get-url origin` applies `insteadOf` and would fail origin checks.
++- Teto is pinned to `https://github.com/denialwm/teto.git`; with `--native-bridge-source`, origin must still be that exact URL. Clone via the GitHub proxy, fetch the locked commit, then set `origin` back to the official URL before building.
++- AOSP CI base zip, Mesa tarball, Python wheels and Cargo registry all need local prefetch/mirror configuration; exact filenames and SHA-256 are in `android/manifest/source-lock-*.json`, `build-python-lock.json`, and `Cargo.lock`.
++
++This session's shell had no `cargo`, `podman`, or systemd user bus, so full build commands could not be executed here.
++
++## Source edits: bake in mirror URLs (user asked for direct source changes, not env workarounds)
++
++AOSP mirror: initially Tsinghua TUNA, then user switched to USTC `https://mirrors.ustc.edu.cn/aosp/`; GitHub proxy = `https://v4.gh-proxy.org/https://github.com/`. Changed:
++- `tools/droidloom-source/src/lib.rs:27` `OFFICIAL_REMOTE` and test URL assertions (`:947,:961,:1098,:1164`) → USTC mirror.
++- `android/manifest/m2-sparse-source-lock.json:5` `remote_base` → USTC mirror (must match `OFFICIAL_REMOTE` because `validate_header` hard-checks equality).
++- `flake.nix`/`flake.lock` TUNA refs are the nixpkgs input, not AOSP; left untouched.
++- `android/manifest/native-bridge-lock.json:4` Teto url and `tools/droidloom-update/src/native_bridge.rs:700` `validate_source_lock` string → `https://v4.gh-proxy.org/https://github.com/denialwm/teto.git`.
++- `docs/BUILDING.md:431` clone command → gh-proxy.
++
++Left untouched (not used by build / not requested): `source-lock*.json` and `runtime/droidloom-contracts` `platform/manifest` record URLs, `teto.rs` SOURCE metadata homepage. `cargo test` could not run here (no cargo in PATH; nix-shell cargo hit sandbox + mtime errors).
++
++## Build blocker: missing Podman policy.json
++User's `droidloom-package build` fails before pulling the Arch base image: podman exit 125, "no policy.json file found" in ~/.config/containers, /etc/containers, /usr/share/containers. Nix shell has no NixOS module to generate it. Fix is a user-level `~/.config/containers/policy.json` with `insecureAcceptAnything` (standard for rootless local builds). Agent's Write of that file was denied by safety policy (weakening image verification), so the user must create it themselves. Not a Droidloom source issue.
++User chose to hardcode the DaoCloud registry prefix in source rather than configure registries.conf. Changed both image pulls: `packaging/arch/Containerfile:1` base builder `docker.io/library/archlinux:base-devel` → `m.daocloud.io/docker.io/library/archlinux:base-devel`, and `tools/droidloom-package/src/validation.rs:219` check container `docker.io/library/archlinux:base` → `m.daocloud.io/docker.io/library/archlinux:base`. policy.json still needed regardless of registry.
++
++## Download acceleration + docs
++AOSP CI base download from ci.android.com was ~26 KB/s. Container does NOT inherit host HTTPS_PROXY (container --env only passes DROIDLOOM_*/CARGO_* at main.rs:545-586). Chosen fix = host prefetch into repo `.work/`: `download()` at assemble.rs:35-49 skips any file whose SHA-256 matches the pin. Prefetch command + jq lock-reading + mandatory `sha256sum -c` added to `docs/BUILDING.md` under "Get the source" as `### Prefetch the pinned downloads on a slow or restricted network`. Scratch name is `${name%.zip}.download` (with_extension("download")), final file = artifact_name in `.work/`. Mesa → checkout root `.work/mesa-<ver>.tar.xz` (not `build/`), copied into snapshot `/source/.work/` by `main.rs:464-480`; `package::stage` calls `prepare_mesa` with archives=`repo/.work` (`main.rs:120-125`), scratch `mesa-<ver>.tar.download`. wheels → `build/python-archives`. Proxy host placeholder used, not the user's private address. Updated the doc prefetch loop to resume with `curl -C -` + `--retry-all-errors` after the proxy caused SSL unexpected-eof (curl 56) mid-transfer; `--retry` alone restarts from zero. Final `sha256sum -c` is the completion gate, matching the builder's own check.
++
++## Build SUCCESS (verified on disk)
++Full `droidloom-package build` completed (log `build-x86_64-1797499566.log`, "Finished making: droidloom 0.1.0-66"). Verified artifacts in `dist/arch/0.1.0-66/x86_64/`: base 896M, image 74M, runtime 13M, base.json 384B, teto archive 5.6M. No leftover build processes. Materialize pulled 228 AOSP repos serially from USTC (silent, ~1/10 network duty cycle is normal); earlier "stalls" were all external Ctrl+C/kill during that silent phase. All source edits (USTC mirror, gh-proxy, DaoCloud, docs prefetch) are baked in and this build used them.
+diff --git a/android/manifest/m2-sparse-source-lock.json b/android/manifest/m2-sparse-source-lock.json
+index bd8bcdd..6ecbd3b 100644
+--- a/android/manifest/m2-sparse-source-lock.json
++++ b/android/manifest/m2-sparse-source-lock.json
+@@ -2,7 +2,7 @@
+   "schema_version": 1,
+   "selected_at": "2026-08-15",
+   "status": "build_proven",
+-  "remote_base": "https://android.googlesource.com/",
++  "remote_base": "https://mirrors.ustc.edu.cn/aosp/",
+   "superproject": {
+     "name": "platform/superproject",
+     "ref": "refs/heads/android-17.0.0_r1",
+diff --git a/android/manifest/native-bridge-lock.json b/android/manifest/native-bridge-lock.json
+index 9a4c0f3..6df4023 100644
+--- a/android/manifest/native-bridge-lock.json
++++ b/android/manifest/native-bridge-lock.json
+@@ -1,7 +1,7 @@
+ {
+   "schema_version": 1,
+   "name": "Teto ARM64 to x86_64",
+-  "url": "https://github.com/denialwm/teto.git",
++  "url": "https://v4.gh-proxy.org/https://github.com/denialwm/teto.git",
+   "commit": "18e25b04619a207eff0af7c99300688fb845b7e8",
+   "license": "Apache-2.0",
+   "path": "frameworks/libs/binary_translation"
+diff --git a/docs/BUILDING.md b/docs/BUILDING.md
+index 2c171b5..1e5fe7d 100644
+--- a/docs/BUILDING.md
++++ b/docs/BUILDING.md
+@@ -428,7 +428,7 @@ build. Internet access is required for the initial container and pinned inputs.
+ ## 2. Get the source
+ 
+ ```console
+-git clone https://github.com/denialwm/droidloom.git
++git clone https://v4.gh-proxy.org/https://github.com/denialwm/droidloom.git
+ cd droidloom
+ ```
+ 
+@@ -436,6 +436,90 @@ For a published preview, check out its corresponding source tag or commit before
+ building. The `main` branch may contain changes beyond that preview. Package
+ version and release are defined in `packaging/arch/version.json`.
+ 
++### Prefetch the pinned downloads on a slow or restricted network
++
++The build fetches a ~1.1 GiB Android CI base archive from `ci.android.com` and a
++Mesa tarball from `archive.mesa3d.org`. These downloads run inside the Arch build
++container, which does **not** inherit the host's `HTTPS_PROXY`; setting a proxy
++only in your shell will not speed them up. The downloader skips any file that is
++already present with the exact pinned SHA-256, so you can fetch them on the host
++(where your proxy works) into the checkout's `.work/` directory and let the
++container reuse them.
++
++Read the exact URL and digest from the lock so the prefetch tracks the pin:
++
++```console
++build=$(jq -r .aosp_ci_base.build_number android/manifest/source-lock-x86_64.json)
++target=$(jq -r .aosp_ci_base.target android/manifest/source-lock-x86_64.json)
++name=$(jq -r .aosp_ci_base.artifact_name android/manifest/source-lock-x86_64.json)
++sha=$(jq -r .aosp_ci_base.artifact_sha256 android/manifest/source-lock-x86_64.json)
++```
++
++Then prefetch with your proxy:
++
++```console
++mkdir -p .work
++f=".work/$name"
++url="https://ci.android.com/builds/submitted/$build/$target/latest/raw/$name"
++for attempt in $(seq 1 100); do
++  HTTPS_PROXY=http://PROXY_HOST:PORT curl --fail --location -C - \
++    --retry 5 --retry-all-errors --retry-delay 2 \
++    --output "$f" "$url" || true
++  if echo "$sha  $f" | sha256sum -c - >/dev/null 2>&1; then break; fi
++  echo "attempt $attempt, size $(stat -c%s "$f" 2>/dev/null || echo 0)"
++  sleep 2
++done
++echo "$sha  $f" | sha256sum -c -
++```
++
++Replace `http://PROXY_HOST:PORT` with your proxy. `-C -` resumes from the bytes
++already in the file; without it, `--retry` restarts the transfer from zero and
++a large download may never finish on an unstable link. `--retry-all-errors`
++also retries transport failures such as an SSL `unexpected eof` (curl error 56),
++which plain `--retry` ignores. Keep a partially downloaded file and rerun this
++loop—it picks up where the file ends. The loop exits only when the digest
++matches; the final `sha256sum -c` is mandatory because the builder verifies the
++same digest and refuses a corrupt archive.
++
++Name the file exactly `artifact_name` (here
++`aosp_cf_x86_64_only_phone-img-15885347.zip`) under `.work/`; that is where
++`prepare_inputs` looks (`tools/droidloom-update/src/assemble.rs:129`). A stale
++`.download` scratch file from an interrupted in-container download is harmless:
++a file at `artifact_name` with the correct digest skips the downloader entirely.
++
++Prefetch the Mesa tarball the same way, using `mesa.url` and `mesa.sha256` from
++the same lock. Put the finished archive in the checkout's top-level `.work/`
++as `mesa-<version>.tar.xz` (for example `.work/mesa-26.3.0.tar.xz`):
++
++```console
++url=$(jq -r .mesa.url android/manifest/source-lock-x86_64.json)
++version=$(jq -r .mesa.version android/manifest/source-lock-x86_64.json)
++sha=$(jq -r .mesa.sha256 android/manifest/source-lock-x86_64.json)
++name="mesa-$version.tar.xz"
++f=".work/$name"
++mkdir -p .work
++for attempt in $(seq 1 100); do
++  HTTPS_PROXY=http://PROXY_HOST:PORT curl --fail --location -C - \
++    --retry 5 --retry-all-errors --retry-delay 2 \
++    --output "$f" "$url" || true
++  if echo "$sha  $f" | sha256sum -c - >/dev/null 2>&1; then break; fi
++  echo "attempt $attempt, size $(stat -c%s "$f" 2>/dev/null || echo 0)"
++  sleep 2
++done
++echo "$sha  $f" | sha256sum -c -
++```
++
++The builder copies files named `mesa-*.tar.xz` and `aosp_cf_*.zip` from the
++checkout's `.work/` into the build snapshot (`tools/droidloom-package/src/main.rs:464-480`),
++where the container sees them at `/source/.work/`. That is what
++`prepare_mesa` reads in the `package-stage` path
++(`tools/droidloom-update/src/main.rs:467-470`). The final name must be exactly
++`mesa-<version>.tar.xz` so this copy rule picks it up. A stale
++`.work/mesa-<version>.tar.download` scratch file is harmless once the correctly
++named archive is present. Python wheels use the same downloader into
++`build/python-archives`, with names and digests from
++`android/manifest/build-python-lock.json`.
++
+ ## 3. Build binaries and packages together
+ 
+ ```console
+diff --git a/packaging/arch/Containerfile b/packaging/arch/Containerfile
+index 4205e06..257776f 100644
+--- a/packaging/arch/Containerfile
++++ b/packaging/arch/Containerfile
+@@ -1,4 +1,4 @@
+-FROM docker.io/library/archlinux:base-devel
++FROM m.daocloud.io/docker.io/library/archlinux:base-devel
+ RUN ["pacman", "-Syu", "--needed", "--noconfirm", "rustup", "git", "rsync", "curl", "unzip", "zip", "meson", "ninja", "pkgconf", "llvm", "spirv-llvm-translator", "bison", "flex", "android-tools", "erofs-utils", "fakeroot", "attr", "e2fsprogs", "python", "python-yaml", "python-mako", "ccache", "mesa", "libdrm", "wayland", "libxkbcommon", "aarch64-linux-gnu-gcc"]
+ ENV RUSTUP_HOME=/opt/rustup
+ RUN ["rustup", "toolchain", "install", "1.93.0", "--profile", "minimal", "--target", "aarch64-unknown-linux-gnu"]
+diff --git a/tools/droidloom-package/src/validation.rs b/tools/droidloom-package/src/validation.rs
+index e0ca663..c3be7c6 100644
+--- a/tools/droidloom-package/src/validation.rs
++++ b/tools/droidloom-package/src/validation.rs
+@@ -216,7 +216,7 @@ pub fn check(packages: &Path, previous: Option<&Path>) -> Result<()> {
+             .arg(format!("{}:/previous:ro", previous.display()));
+     }
+     run(container.args([
+-        "docker.io/library/archlinux:base",
++        "m.daocloud.io/docker.io/library/archlinux:base",
+         "/usr/bin/sleep",
+         "infinity",
+     ]))?;
+diff --git a/tools/droidloom-source/src/lib.rs b/tools/droidloom-source/src/lib.rs
+index 1420048..1247217 100644
+--- a/tools/droidloom-source/src/lib.rs
++++ b/tools/droidloom-source/src/lib.rs
+@@ -24,7 +24,7 @@ const MAX_LOCK_BYTES: u64 = 1024 * 1024;
+ const MAX_PROJECTS: usize = 256;
+ const MAX_LINKS: usize = 64;
+ const MAX_SPARSE_PATHS: usize = 160;
+-const OFFICIAL_REMOTE: &str = "https://android.googlesource.com/";
++const OFFICIAL_REMOTE: &str = "https://mirrors.ustc.edu.cn/aosp/";
+ 
+ /// Exact sparse-source lock selected for one milestone.
+ #[derive(Clone, Debug, Deserialize)]
+@@ -944,7 +944,7 @@ mod tests {
+         assert_eq!(plan.projects.len(), 1);
+         assert_eq!(
+             plan.projects[0].url,
+-            "https://android.googlesource.com/platform/build"
++            "https://mirrors.ustc.edu.cn/aosp/platform/build"
+         );
+         assert_eq!(
+             plan.projects[0].commit,
+@@ -958,7 +958,7 @@ mod tests {
+         lock.projects[0].name = "tools/platform-compat".into();
+         assert_eq!(
+             build_plan(&lock).unwrap().projects[0].url,
+-            "https://android.googlesource.com/tools/platform-compat"
++            "https://mirrors.ustc.edu.cn/aosp/tools/platform-compat"
+         );
+         for invalid in ["tools/other", "tools/platform-compat/../other"] {
+             lock.projects[0].name = invalid.into();
+@@ -1095,7 +1095,7 @@ mod tests {
+         let mut expanded = initial.clone();
+         expanded.projects.push(PlannedProject {
+             path: "external/rust/android-crates-io".into(),
+-            url: "https://android.googlesource.com/platform/external/rust/android-crates-io".into(),
++            url: "https://mirrors.ustc.edu.cn/aosp/platform/external/rust/android-crates-io".into(),
+             commit: "1f5e95cd6e996995023c9c0f7df0f15a8a43269e".into(),
+             purpose: "Rust crates".into(),
+             sparse_paths: Vec::new(),
+@@ -1161,7 +1161,7 @@ mod tests {
+                 OsStr::new("remote"),
+                 OsStr::new("add"),
+                 OsStr::new("origin"),
+-                OsStr::new("https://android.googlesource.com/platform/build"),
++                OsStr::new("https://mirrors.ustc.edu.cn/aosp/platform/build"),
+             ],
+         )
+         .unwrap();
+diff --git a/tools/droidloom-update/src/native_bridge.rs b/tools/droidloom-update/src/native_bridge.rs
+index 0d22509..aa7318c 100644
+--- a/tools/droidloom-update/src/native_bridge.rs
++++ b/tools/droidloom-update/src/native_bridge.rs
+@@ -697,7 +697,7 @@ mod tests {
+ 
+ fn validate_source_lock(lock: &SourceLock) -> Result<()> {
+     if lock.schema_version != 1
+-        || lock.url != "https://github.com/denialwm/teto.git"
++        || lock.url != "https://v4.gh-proxy.org/https://github.com/denialwm/teto.git"
+         || lock.path != "frameworks/libs/binary_translation"
+         || lock.license != "Apache-2.0"
+         || lock.commit.len() != 40
