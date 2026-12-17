@@ -1,0 +1,57 @@
+x86_64: 临时禁用 HWUI Vulkan，规避 ANV AHardwareBuffer 崩溃
+
+From: zehuajun <zehuajun@zehuajun.top>
+
+Mesa 26.3.0 ANV 在 droidloom/minigbm Android 17 x86_64 上无法导入窗口
+AHardwareBuffer。resolve_ahb_image() 只用 assert(result == VK_SUCCESS)
+检查导入结果，release 构建会吞掉失败并留下零初始化的 isl_surf；随后
+GrVkImageView::Make -> anv_CreateImageView -> anv_image_fill_surface_state
+-> isl_gfx125_surf_fill_state_s -> isl_encode_halign 在无效对齐值上触发
+UNREACHABLE 表查找崩溃（Settings、Firefox；Planet/Unity swapchain 同时报
+vkCreateImage w/ native buffer failed: -2 = VK_ERROR_OUT_OF_DEVICE_MEMORY）。
+
+已检查 Mesa 26.3.1/26.3.2 和 main（2026-12-18）：仍保留
+resolve_ahb_image 的 assert-only 检查和 isl_encode_halign 的 switch，
+无对应上游修复。
+
+临时在 x86_64 产品 vendor properties 中设置 ro.hwui.use_vulkan=false，
+保持 HWUI 走 GLES，ro.hardware.vulkan=intel 仍供显式 Vulkan 应用/游戏使用；
+待 ANV AHardwareBuffer 导入修复后移除。同步更新 x86_64 产品契约测试。
+---
+ .../device/droidloom_x86_64/droidloom_x86_64.mk    |    8 ++++++++
+ .../tests/repository_contracts.rs                  |    2 ++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/android/device/droidloom_x86_64/droidloom_x86_64.mk b/android/device/droidloom_x86_64/droidloom_x86_64.mk
+index a13aa98..8fba60e 100644
+--- a/android/device/droidloom_x86_64/droidloom_x86_64.mk
++++ b/android/device/droidloom_x86_64/droidloom_x86_64.mk
+@@ -97,7 +97,15 @@ PRODUCT_COPY_FILES += \
+ # ro.hardware.vulkan here is the image default only: setup overrides it per
+ # cell from the renderer (`vulkan_hal` in cell.json), so Intel hosts load
+ # vulkan.intel.
++# Temporary workaround: Mesa 26.3.0 ANV cannot import minigbm's Android 17
++# AHardwareBuffer on x86_64. resolve_ahb_image() only asserts on failure and
++# leaves the surface zeroed, so HWUI Vulkan crashes in GrVkImageView::Make ->
++# anv_image_view_init -> isl_encode_halign (Settings, Firefox), while Unity's
++# swapchain gets VK_ERROR_OUT_OF_DEVICE_MEMORY. Mesa 26.3.2 and main still
++# contain the same assert-swallow and isl_encode_halign switch; keep HWUI on
++# GLES until ANV/AHB import is fixed, while apps keep the Vulkan HAL above.
+ PRODUCT_VENDOR_PROPERTIES += \
++    ro.hwui.use_vulkan=false \
+     debug.graphics.game_default_frame_rate.disabled=true \
+     ro.config.alarm_alert=Alarm_Classic.ogg \
+     ro.egl.blobcache.multifile=true \
+diff --git a/runtime/droidloom-contracts/tests/repository_contracts.rs b/runtime/droidloom-contracts/tests/repository_contracts.rs
+index 99832a3..3c69003 100644
+--- a/runtime/droidloom-contracts/tests/repository_contracts.rs
++++ b/runtime/droidloom-contracts/tests/repository_contracts.rs
+@@ -485,6 +485,8 @@ fn x86_64_product_uses_native_amd_and_intel_dmabufs_and_drivers() {
+     assert!(product.contains("vulkan.radeon"));
+     assert!(product.contains("vulkan.intel"));
+     assert!(product.contains("ro.hardware.vulkan=radeon"));
++    // Temporary workaround for Mesa ANV AHardwareBuffer import crashes.
++    assert!(product.contains("ro.hwui.use_vulkan=false"));
+     // The cell's `forwarding` graphics pairing selects it over radeon.
+     assert!(product.contains("vulkan.droidloom"));
+ }
