@@ -3,3 +3,4 @@
 02-minigbm-xe-支持-DG2.patch
 03-x86_64-支持-Intel-Vulkan.patch
 04-x86_64-临时禁用-HWUI-Vulkan.patch
+05-minigbm-xe-DG2-使用-Tile4.patch
