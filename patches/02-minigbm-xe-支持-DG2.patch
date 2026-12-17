@@ -1,0 +1,84 @@
+minigbm: 让 xe 后端支持 DG2
+
+From: zehuajun <zehuajun@zehuajun.top>
+
+Arc A770/A750 等 DG2（0x5690..0x56BF）设备之前被 xe_init() 拒绝，
+报 "Xe driver is not supported on your platform"，图形分配器起不来。
+
+- intel_defines.h 新增加 dg2_ids 设备 ID 表；
+- xe_info_from_device_id() 识别 DG2 并置 graphics_version = 12；
+- xe_get_modifier_order() 在 graphics_version == 12 时选用
+  gen12_modifier_order，与 i915 后端一致。
+
+与 desktop/droidloom/0001-minigbm-xe-dg2.patch 内容一致，直接合入
+AOSP 的 external/minigbm 补丁列表。
+---
+ android/aosp-patches/0045-minigbm-xe-dg2.patch |   43 ++++++++++++++++++++++++
+ tools/droidloom-update/src/android.rs          |    4 ++
+ 2 files changed, 47 insertions(+)
+ create mode 100644 android/aosp-patches/0045-minigbm-xe-dg2.patch
+
+diff --git a/android/aosp-patches/0045-minigbm-xe-dg2.patch b/android/aosp-patches/0045-minigbm-xe-dg2.patch
+new file mode 100644
+index 0000000..3c34c61
+--- /dev/null
++++ b/android/aosp-patches/0045-minigbm-xe-dg2.patch
+@@ -0,0 +1,43 @@
++diff --git a/intel_defines.h b/intel_defines.h
++index e6cdaa7..500097d 100644
++--- a/intel_defines.h
+++++ b/intel_defines.h
++@@ -79,3 +79,10 @@ const uint16_t lnl_ids[] = {
++ 
++ const uint16_t ptl_ids[] = { 0xB080, 0xB081, 0xB082, 0xB083, 0xB08F,
++ 			     0xB090, 0xB0A0, 0xB0B0, 0xFD80, 0xFD81 };
+++
+++const uint16_t dg2_ids[] = {
+++	0x5690, 0x5691, 0x5692, 0x5693, 0x5694, 0x5695, 0x5696, 0x5697,
+++	0x56A0, 0x56A1, 0x56A2, 0x56A3, 0x56A4, 0x56A5, 0x56A6,
+++	0x56B0, 0x56B1, 0x56B2, 0x56B3, 0x56BA, 0x56BB, 0x56BC, 0x56BD,
+++	0x56BE, 0x56BF,
+++};
++diff --git a/xe.c b/xe.c
++index 03c019a..3c91c1c 100644
++--- a/xe.c
+++++ b/xe.c
++@@ -103,6 +103,14 @@ static void xe_info_from_device_id(struct xe_device *xe)
++ 			return;
++ 		}
++ 	}
+++
+++	/* Gen 12.55 (DG2 / Alchemist) */
+++	for (i = 0; i < ARRAY_SIZE(dg2_ids); i++) {
+++		if (dg2_ids[i] == xe->device_id) {
+++			xe->graphics_version = 12;
+++			return;
+++		}
+++	}
++ }
++ 
++ static void xe_get_modifier_order(struct xe_device *xe)
++@@ -110,7 +118,7 @@ static void xe_get_modifier_order(struct xe_device *xe)
++ 	if (xe->is_mtl_or_newer) {
++ 		xe->modifier.order = xe_lpdp_modifier_order;
++ 		xe->modifier.count = ARRAY_SIZE(xe_lpdp_modifier_order);
++-	} else if (xe->is_xelpd) {
+++	} else if (xe->graphics_version == 12) {
++ 		xe->modifier.order = gen12_modifier_order;
++ 		xe->modifier.count = ARRAY_SIZE(gen12_modifier_order);
++ 	} else {
+diff --git a/tools/droidloom-update/src/android.rs b/tools/droidloom-update/src/android.rs
+index 490cc05..91fbb63 100644
+--- a/tools/droidloom-update/src/android.rs
++++ b/tools/droidloom-update/src/android.rs
+@@ -468,6 +468,10 @@ const PATCHES: &[(&str, &str)] = &[
+         "external/minigbm",
+         "android/aosp-patches/0043-minigbm-msm-cached-coherent.patch",
+     ),
++    (
++        "external/minigbm",
++        "android/aosp-patches/0045-minigbm-xe-dg2.patch",
++    ),
+     (
+         "system/vold",
+         "android/aosp-patches/0008-vold-preserve-shared-storage-submounts.patch",
