@@ -37,9 +37,10 @@ stg series
 
 | 序号 | 补丁 | 内容 |
 | --- | --- | --- |
-| 02 | `minigbm-xe-支持-DG2.patch` | `xe` 后端加入 DG2 设备 ID，按 Gen12 选择 modifier order；同时注册 AOSP patch。 |
+| 01 | `在网络受限的环境下构建.patch` | 适配受限网络环境的构建文档与源获取约束。 |
+| 02 | `minigbm-xe-支持-DG2.patch` | `xe` 后端加入 DG2 设备 ID，初步支持 DG2；注册 AOSP 补丁 `0045`。 |
 | 03 | `x86_64-支持-Intel-Vulkan.patch` | 构建并打包 `vulkan.intel`；CellSpec 增加 `vulkan_hal`；setup/更新按 renderer vendor 推导 HAL，supervisor 按 cell 覆盖 `ro.hardware.vulkan`。 |
-| 04 | `x86_64-临时禁用-HWUI-Vulkan.patch` | 设置 `ro.hwui.use_vulkan=false`，让 HWUI 走 GLES；保留 `ro.hardware.vulkan=intel` 给显式 Vulkan 应用。 |
+| 04 | `minigbm-xe-DG2-使用-Tile4.patch` | DG2 改用 `I915_FORMAT_MOD_4_TILED`（注册 AOSP 补丁 `0046`），修复 GFX12.5 上 ANV 导入 AHardwareBuffer 失败导致的 HWUI Vulkan 崩溃和 Unity swapchain `-2`。 |
 
 ## 修改补丁
 
