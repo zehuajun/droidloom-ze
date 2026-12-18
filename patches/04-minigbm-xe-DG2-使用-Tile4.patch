@@ -17,7 +17,7 @@ I915_FORMAT_MOD_Y_TILED 的窗口 AHardwareBuffer：
 
 新增外部 minigbm 补丁 0046，让 xe 后端为 DG2 使用
 I915_FORMAT_MOD_4_TILED：
-- xe_device 记录 is_dg2；
+- xe 后端按 graphics_version == 125（Gen 12.55）识别 DG2；
 - dg2_modifier_order 为 {4_TILED, X_TILED, LINEAR}；
 - xe_add_combinations()/xe_bo_compute_metadata() 对 DG2 使用 Tile4；
 - 保留 0045 仅负责 DG2 设备识别，两个补丁各自解决一个问题。
@@ -28,19 +28,19 @@ issue/PR；droidloom upstream 仅有相关的 #127（DG2 minigbm 初始化）与
 #135（Intel Vulkan 缺失）。0045+0046 已顺序应用并通过 gcc -fsyntax-only。
 临时规避 ro.hwui.use_vulkan=false（patch 04）待此修复部署验证后移除。
 ---
- .../aosp-patches/0046-minigbm-xe-dg2-tile4.patch   |   73 ++++++++++++++++++++
+ .../aosp-patches/0046-minigbm-xe-dg2-tile4.patch   |   60 ++++++++++++++++++++
  tools/droidloom-update/src/android.rs              |    4 +
- 2 files changed, 77 insertions(+)
+ 2 files changed, 64 insertions(+)
  create mode 100644 android/aosp-patches/0046-minigbm-xe-dg2-tile4.patch
 
 diff --git a/android/aosp-patches/0046-minigbm-xe-dg2-tile4.patch b/android/aosp-patches/0046-minigbm-xe-dg2-tile4.patch
 new file mode 100644
-index 0000000..49fa429
+index 0000000..1c93012
 --- /dev/null
 +++ b/android/aosp-patches/0046-minigbm-xe-dg2-tile4.patch
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,60 @@
 +diff --git a/intel_defines.h b/intel_defines.h
-+index 500097d..a5689dd 100644
++index e2ec2ff..7b3d923 100644
 +--- a/intel_defines.h
 ++++ b/intel_defines.h
 +@@ -41,6 +41,12 @@ static const uint64_t gen12_modifier_order[] = {
@@ -57,61 +57,48 @@ index 0000000..49fa429
 + 	/* TODO(ryanneph): I915_FORMAT_MOD_4_TILED_MTL_RC_CCS, */
 + 	I915_FORMAT_MOD_4_TILED,
 +diff --git a/xe.c b/xe.c
-+index 3c91c1c..dfc1a15 100644
++index ccffdf9..2678d9f 100644
 +--- a/xe.c
 ++++ b/xe.c
-+@@ -31,6 +31,7 @@ struct xe_device {
-+ 	uint32_t graphics_version;
-+ 	int device_id;
-+ 	bool is_xelpd;
-++	bool is_dg2;
-+ 	/*TODO : cleanup is_mtl_or_newer to avoid adding variables for every new platforms */
-+ 	bool is_mtl_or_newer;
-+ 	int32_t has_hw_protection;
-+@@ -53,6 +54,7 @@ static void xe_info_from_device_id(struct xe_device *xe)
-+ 	unsigned i;
-+ 	xe->graphics_version = 0;
-+ 	xe->is_xelpd = false;
-++	xe->is_dg2 = false;
-+ 	xe->is_mtl_or_newer = false;
-+ 
-+ 	/* search lists from most-->least specific */
-+@@ -107,6 +109,7 @@ static void xe_info_from_device_id(struct xe_device *xe)
-+ 	/* Gen 12.55 (DG2 / Alchemist) */
-+ 	for (i = 0; i < ARRAY_SIZE(dg2_ids); i++) {
-+ 		if (dg2_ids[i] == xe->device_id) {
-++			xe->is_dg2 = true;
-+ 			xe->graphics_version = 12;
-+ 			return;
-+ 		}
-+@@ -118,6 +121,9 @@ static void xe_get_modifier_order(struct xe_device *xe)
++@@ -118,7 +118,10 @@ static void xe_get_modifier_order(struct xe_device *xe)
 + 	if (xe->is_mtl_or_newer) {
 + 		xe->modifier.order = xe_lpdp_modifier_order;
 + 		xe->modifier.count = ARRAY_SIZE(xe_lpdp_modifier_order);
-++	} else if (xe->is_dg2) {
++-	} else if (xe->graphics_version == 12 || xe->graphics_version == 125) {
+++	} else if (xe->graphics_version == 125) {
 ++		xe->modifier.order = dg2_modifier_order;
 ++		xe->modifier.count = ARRAY_SIZE(dg2_modifier_order);
-+ 	} else if (xe->graphics_version == 12) {
+++	} else if (xe->graphics_version == 12) {
 + 		xe->modifier.order = gen12_modifier_order;
 + 		xe->modifier.count = ARRAY_SIZE(gen12_modifier_order);
-+@@ -225,7 +231,7 @@ static int xe_add_combinations(struct driver *drv)
++ 	} else {
++@@ -225,7 +228,7 @@ static int xe_add_combinations(struct driver *drv)
 + 				    (xe->graphics_version >= 11 ? BO_USE_SCANOUT : 0) |
 + 				    render_not_linear;
 + 
 +-	if (xe->is_mtl_or_newer) {
-++	if (xe->is_mtl_or_newer || xe->is_dg2) {
+++	if (xe->is_mtl_or_newer || xe->graphics_version == 125) {
 + 		struct format_metadata metadata_4_tiled = { .tiling = XE_TILING_4,
 + 							    .priority = 3,
 + 							    .modifier = I915_FORMAT_MOD_4_TILED };
-+@@ -557,7 +563,7 @@ static int xe_bo_compute_metadata(struct bo *bo, uint32_t width, uint32_t height
++@@ -557,7 +560,7 @@ static int xe_bo_compute_metadata(struct bo *bo, uint32_t width, uint32_t height
 + 		if (!combo)
 + 			return -EINVAL;
 + 
 +-		if ((xe->is_mtl_or_newer) &&
-++		if ((xe->is_mtl_or_newer || xe->is_dg2) &&
+++		if ((xe->is_mtl_or_newer || xe->graphics_version == 125) &&
 + 		    ((use_flags == (BO_USE_SCANOUT | BO_USE_TEXTURE | BO_USE_HW_VIDEO_DECODER)) ||
 + 		     (use_flags == (BO_USE_RENDERING | BO_USE_TEXTURE | BO_USE_SCANOUT)) ||
 + 		     (use_flags == (BO_USE_TEXTURE | BO_USE_RENDERING)))) {
++@@ -564,5 +567,6 @@ static int xe_bo_compute_metadata(struct bo *bo, uint32_t width, uint32_t height
++-			modifier = (xe->graphics_version >= 20) ? I915_FORMAT_MOD_4_TILED_LNL_CCS
++-								: I915_FORMAT_MOD_4_TILED;
+++			modifier = (xe->is_mtl_or_newer && xe->graphics_version >= 20)
+++					   ? I915_FORMAT_MOD_4_TILED_LNL_CCS
+++					   : I915_FORMAT_MOD_4_TILED;
++ 		} else {
++ 			modifier = combo->metadata.modifier;
++ 		}
 diff --git a/tools/droidloom-update/src/android.rs b/tools/droidloom-update/src/android.rs
 index 91fbb63..11247e9 100644
 --- a/tools/droidloom-update/src/android.rs
